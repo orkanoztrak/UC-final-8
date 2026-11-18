@@ -30,19 +30,50 @@ def parse_date(value):
     return timestamp
 
 
+def load_external_data(weather_file, holiday_file):
+    # Load meteorological information
+    with h5py.File(weather_file, "r") as f:
+        dates = np.array(f["date"])
+        temperature = np.array(f["Temperature"], dtype=np.float32)
+
+    # Map each meteorological timestamp to its temperature
+    weather = {
+        parse_date(date): float(temp)
+        for date, temp in zip(dates, temperature)
+    }
+
+    # Load holiday information
+    with open(holiday_file, "r") as f:
+        holiday_dates = {
+            line.strip()
+            for line in f
+        }
+
+    # Convert holiday dates to datetime.date objects
+    holidays = [
+        datetime.strptime(date, "%Y%m%d").date()
+        for date in holiday_dates
+    ]
+
+    return weather, holidays
+
+
 class TaxiBJDataset(Dataset):
 
-    def __init__(self, data, dates, t_params=(5, 3, 3)):
+    def __init__(self, data, dates, weather, holidays, t_params=(5, 3, 3)):
         self.data = torch.tensor(data, dtype=torch.float32)
         self.t_params = t_params
 
+        self.weather = weather
+        self.holidays = holidays
+
         # Map each date to an actual datetime timestamp
-        timestamps = [parse_date(d) for d in dates]
+        self.timestamps = [parse_date(d) for d in dates]
 
         # Create a mapping
         self.timestamp_to_index = {
             timestamp: i
-            for i, timestamp in enumerate(timestamps)
+            for i, timestamp in enumerate(self.timestamps)
         }
 
         # Store each sample. Each sample consists of a fixed number of:
@@ -55,7 +86,7 @@ class TaxiBJDataset(Dataset):
 
         # Generate valid training samples
         # The model needs three input tensors: closeness, period and trend
-        for i, timestamp in enumerate(timestamps):
+        for i, timestamp in enumerate(self.timestamps):
 
             # Only use observations between 06:00 and 23:59
             if not (6 <= timestamp.hour <= 23):
@@ -121,6 +152,21 @@ class TaxiBJDataset(Dataset):
         # Retrieve the index of each part of the training sample
         close_idx, period_idx, trend_idx, target_idx = self.samples[index]
 
+        # Retrieve the target timestamp
+        target_timestamp = self.timestamps[target_idx]
+
+        # Retrieve temperature
+        temperature = self.weather[target_timestamp]
+
+        # Determine whether the target date is a holiday
+        holiday = target_timestamp.date() in self.holidays
+
+        # Combine external features
+        external = torch.tensor(
+            [temperature, float(holiday)],
+            dtype=torch.float32
+        )
+
         # Find the corresponding datapoint
         closeness = self.data[close_idx]
         period = self.data[period_idx]
@@ -134,4 +180,4 @@ class TaxiBJDataset(Dataset):
         period = period.flatten(0, 1)
         trend = trend.flatten(0, 1)
 
-        return closeness, period, trend, target
+        return closeness, period, trend, external, target

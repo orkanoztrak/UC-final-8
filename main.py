@@ -6,7 +6,7 @@ from torch.utils.data import DataLoader, Subset
 import numpy as np
 
 from model import DeepLGR
-from data import TaxiBJDataset, load_taxibj
+from data import TaxiBJDataset, load_taxibj, load_external_data
 
 # Set seed for reproducibility
 np.random.seed(42)
@@ -22,6 +22,11 @@ data, dates = load_taxibj(
     "data/TaxiBJ/BJ15_M32x32_T30_InOut.h5"
 )
 
+weather, holidays = load_external_data(
+    "data/TaxiBJ/BJ_Meteorology.h5",
+    "data/TaxiBJ/BJ_Holiday.txt"
+)
+
 # Configure sample size for closeness, period and trend
 t_params = (5, 3, 3)
 
@@ -29,6 +34,8 @@ t_params = (5, 3, 3)
 dataset = TaxiBJDataset(
     data,
     dates,
+    weather,
+    holidays,
     t_params=t_params
 )
 
@@ -121,10 +128,11 @@ def train_loop(
         # Since the model uses three input tensors as input and concatenates them itself,
         # we need to retrieve them separately and store them all on the used device.
         # Naturally we also need to store the targets.
-        for closeness, period, trend, target in train_loader:
+        for closeness, period, trend, external, target in train_loader:
             closeness = closeness.to(device)
             period = period.to(device)
             trend = trend.to(device)
+            external = external.to(device)
             target = target.to(device)
 
             # Reset gradients
@@ -134,8 +142,9 @@ def train_loop(
             predictions = model((
                 closeness,
                 period,
-                trend
-            ))
+                trend),
+                external
+            )
 
             # Calculate loss
             loss = criterion(predictions, target)
@@ -195,19 +204,21 @@ def evaluate(model, dataloader, device):
     total_elements = 0
 
     with torch.no_grad():
-        for closeness, period, trend, target in dataloader:
+        for closeness, period, trend, external, target in dataloader:
             # Again, store each input tensor and the labels on the correct device
             closeness = closeness.to(device)
             period = period.to(device)
             trend = trend.to(device)
+            external = external.to(device)
             target = target.to(device)
 
             # Obtain predictions
             predictions = model((
                 closeness,
                 period,
-                trend
-            ))
+                trend),
+                external
+            )
 
             # Store total absolute error
             total_absolute_error += torch.abs(
