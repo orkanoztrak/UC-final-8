@@ -12,7 +12,10 @@ class DeepLGR(nn.Module):
                  width=128, # flow map width
                  pred_step=1, # number of ahead steps
                  flag_global=True, # whether to use global relation module
-                 predictor='td' # "td": tensor decomposition, "md": matrix decomposition
+                 predictor='td', # "td": tensor decomposition, "md": matrix decomposition
+                 external_dim=0, # size of the external feature vector (0 = no external features)
+                 use_external=True, # False = original DeepLGR (ablation baseline)
+                 modulator_hidden=128 # hidden size of the core modulator
                  ):
 
         super(DeepLGR, self).__init__()
@@ -23,6 +26,10 @@ class DeepLGR(nn.Module):
         self.out_channels = out_channels * pred_step
         self.flag_global = flag_global
         self.predictor = predictor
+        self.use_external = use_external and external_dim > 0
+
+        if self.use_external and predictor != 'td':
+            raise ValueError("External features are only used by the 'td' predictor (they modulate the core tensor).")
 
         in_channels = sum(t_params) * in_channels
 
@@ -43,6 +50,7 @@ class DeepLGR(nn.Module):
             d1 = 16
             d2 = 16
             d3 = 32
+            self.core_shape = (d1, d2, d3)
             self.core = nn.Parameter(torch.FloatTensor(d1, d2, d3))
             self.F = nn.Parameter(torch.FloatTensor(d3, n_filters * self.out_channels))
             self.H = nn.Parameter(torch.FloatTensor(d1, height))
@@ -59,18 +67,26 @@ class DeepLGR(nn.Module):
         else:
             self.output_conv = nn.Sequential(nn.Conv2d(n_filters, self.out_channels, 1, 1, 0))
 
-        self.core_modulator = nn.Sequential(
-            nn.Linear(2, 128),
-            nn.ReLU(),
-            nn.Linear(128, 16 * 16 * 32),
-            nn.Tanh()
-        )
+        # External features -> element-wise multipliers for the core tensor.
+        # The last layer starts at zero, so modulation = tanh(0) = 0 and the model
+        # begins exactly as the original DeepLGR; it only learns to use the
+        # external features where that lowers the loss.
+        if self.use_external:
+            d1, d2, d3 = self.core_shape
+            self.core_modulator = nn.Sequential(
+                nn.Linear(external_dim, modulator_hidden),
+                nn.ReLU(),
+                nn.Linear(modulator_hidden, d1 * d2 * d3),
+                nn.Tanh()
+            )
+            nn.init.zeros_(self.core_modulator[2].weight)
+            nn.init.zeros_(self.core_modulator[2].bias)
 
-    def forward(self, inputs, external):
+    def forward(self, inputs, external=None):
         # inputs: a tuple of three tensors regarding the closeness, periodic and trend.
         #        each of them are of shape [batch_size, in_channels * nb_previous_steps, height, weight]
         #
-        # external: a tensor of shape [external_factor_size, sample_size]
+        # external: a tensor of shape [batch_size, external_dim] (ignored when use_external=False)
         #
         # output: [batch_size, out_channels * nb_future_steps, height, weight]
         # in our application, in_channels = out_channels = 2, i.e., inflow and outflow
@@ -92,8 +108,12 @@ class DeepLGR(nn.Module):
         if self.predictor == 'td':  # tensor decomposition
             out = out.reshape(b, self.n_filters, -1).permute(0, 2, 1)  # [b, H*W, n_filters]
 
-            modulation = self.core_modulator(external).view(b, 16, 16, 32)  # [b, 16, 16, 32]
-            core = self.core.unsqueeze(0) * (1 + modulation)  # [b, 16, 16, 32]
+            if self.use_external:
+                modulation = self.core_modulator(external).view(b, *self.core_shape)  # [b, 16, 16, 32]
+                core = self.core.unsqueeze(0) * (1 + modulation)  # [b, 16, 16, 32]
+            else:
+                # Original DeepLGR: the same core for every sample
+                core = self.core.unsqueeze(0).expand(b, -1, -1, -1)  # [b, 16, 16, 32]
 
             #     region_param = torch.matmul(self.core, self.F) # [16, 16, n_filters*out_channels]
             #     region_param = region_param.permute(1, 2, 0) # [16, n_f*out_c, 16]
