@@ -12,7 +12,8 @@ class DeepLGR(nn.Module):
                  width=128, # flow map width
                  pred_step=1, # number of ahead steps
                  flag_global=True, # whether to use global relation module
-                 predictor='td' # "td": tensor decomposition, "md": matrix decomposition
+                 predictor='td', # "td": tensor decomposition, "md": matrix decomposition
+                 use_external = False
                  ):
 
         super(DeepLGR, self).__init__()
@@ -23,6 +24,7 @@ class DeepLGR(nn.Module):
         self.out_channels = out_channels * pred_step
         self.flag_global = flag_global
         self.predictor = predictor
+        self.use_external = use_external
 
         in_channels = sum(t_params) * in_channels
 
@@ -92,23 +94,24 @@ class DeepLGR(nn.Module):
         if self.predictor == 'td':  # tensor decomposition
             out = out.reshape(b, self.n_filters, -1).permute(0, 2, 1)  # [b, H*W, n_filters]
 
-            modulation = self.core_modulator(external).view(b, 16, 16, 32)  # [b, 16, 16, 32]
-            core = self.core.unsqueeze(0) * (1 + modulation)  # [b, 16, 16, 32]
+            if self.use_external:
+                modulation = self.core_modulator(external).view(b, 16, 16, 32)  # [b, 16, 16, 32]
+                core = self.core.unsqueeze(0) * (1 + modulation)  # [b, 16, 16, 32]
 
-            #     region_param = torch.matmul(self.core, self.F) # [16, 16, n_filters*out_channels]
-            #     region_param = region_param.permute(1, 2, 0) # [16, n_f*out_c, 16]
-            #     region_param = torch.matmul(region_param, self.H) # [16, n_f*out_c, H]
-            #     region_param = region_param.permute(1, 2, 0) # [n_f*out_c, H, 16]
-            #     region_param = torch.matmul(region_param, self.W) # [n_f*out_c, H, W]
-            #     region_param = region_param.unsqueeze(0).repeat(b, 1, 1, 1) # [b, n_f*out_c, H, W]
-            #     region_param = region_param.reshape(b, -1, self.n_filters, self.height*self.width).permute(0, 3, 2, 1) # [b, H*W, n_f, 2]
-            region_param = torch.matmul(core, self.F)  # [b, 16, 16, n_filters*out_channels]
-            region_param = region_param.permute(0, 2, 3, 1)  # [b, 16, n_f*out_c, 16]
-            region_param = torch.matmul(region_param, self.H)  # [b, 16, n_f*out_c, H]
-            region_param = region_param.permute(0, 2, 3, 1)  # [b, n_f*out_c, H, 16]
-            region_param = torch.matmul(region_param, self.W)  # [b, n_f*out_c, H, W]
-            region_param = region_param.reshape(b, -1, self.n_filters, self.height * self.width).permute(0, 3, 2,1)  # [b, H*W, n_f, out_channels]
+                region_param = torch.matmul(core, self.F)  # [b, 16, 16, n_filters*out_channels]
+                region_param = region_param.permute(0, 2, 3, 1)  # [b, 16, n_f*out_c, 16]
+                region_param = torch.matmul(region_param, self.H)  # [b, 16, n_f*out_c, H]
+                region_param = region_param.permute(0, 2, 3, 1)  # [b, n_f*out_c, H, 16]
+                region_param = torch.matmul(region_param, self.W)  # [b, n_f*out_c, H, W]
+            else:
+                region_param = torch.matmul(self.core, self.F) # [16, 16, n_filters*out_channels]
+                region_param = region_param.permute(1, 2, 0) # [16, n_f*out_c, 16]
+                region_param = torch.matmul(region_param, self.H) # [16, n_f*out_c, H]
+                region_param = region_param.permute(1, 2, 0) # [n_f*out_c, H, 16]
+                region_param = torch.matmul(region_param, self.W) # [n_f*out_c, H, W]
+                region_param = region_param.unsqueeze(0).repeat(b, 1, 1, 1) # [b, n_f*out_c, H, W]
 
+            region_param = region_param.reshape(b, -1, self.n_filters, self.height*self.width).permute(0, 3, 2, 1) # [b, H*W, n_f, 2]
             region_features = out.unsqueeze(3).repeat(1, 1, 1, self.out_channels)  # [b, H*W, n_filters, 2]
 
             out = torch.sum(region_features * region_param, 2).reshape(b, self.height, self.width, -1)  # [b, H, W, 2]

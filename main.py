@@ -8,6 +8,8 @@ import numpy as np
 from model import DeepLGR
 from data import TaxiBJDataset, load_taxibj, load_external_data
 
+USE_EXTERNAL = True
+
 # Set seed for reproducibility
 np.random.seed(42)
 torch.manual_seed(42)
@@ -22,10 +24,13 @@ data, dates = load_taxibj(
     "data/TaxiBJ/BJ15_M32x32_T30_InOut.h5"
 )
 
-weather, holidays = load_external_data(
-    "data/TaxiBJ/BJ_Meteorology.h5",
-    "data/TaxiBJ/BJ_Holiday.txt"
-)
+if USE_EXTERNAL:
+    weather, holidays = load_external_data(
+        "data/TaxiBJ/BJ_Meteorology.h5",
+        "data/TaxiBJ/BJ_Holiday.txt"
+    )
+else:
+    weather = holidays = None
 
 # Configure sample size for closeness, period and trend
 t_params = (5, 3, 3)
@@ -255,7 +260,8 @@ model = DeepLGR(
     width=32,
     pred_step=1,
     flag_global=True,
-    predictor="td"
+    predictor="td",
+    use_external=USE_EXTERNAL
 ).to(device)
 
 # Train the model

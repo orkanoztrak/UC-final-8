@@ -64,8 +64,12 @@ class TaxiBJDataset(Dataset):
         self.data = torch.tensor(data, dtype=torch.float32)
         self.t_params = t_params
 
-        self.weather = weather
-        self.holidays = holidays
+        if weather and holidays:
+            self.weather = weather
+            self.holidays = holidays
+        else:
+            self.weather = None
+            self.holidays = None
 
         # Map each date to an actual datetime timestamp
         self.timestamps = [parse_date(d) for d in dates]
@@ -155,17 +159,20 @@ class TaxiBJDataset(Dataset):
         # Retrieve the target timestamp
         target_timestamp = self.timestamps[target_idx]
 
-        # Retrieve temperature
-        temperature = self.weather[target_timestamp]
+        if self.weather and self.holidays:
+            # Retrieve temperature
+            temperature = self.weather[target_timestamp]
 
-        # Determine whether the target date is a holiday
-        holiday = target_timestamp.date() in self.holidays
+            # Determine whether the target date is a holiday
+            holiday = target_timestamp.date() in self.holidays
 
-        # Combine external features
-        external = torch.tensor(
-            [temperature, float(holiday)],
-            dtype=torch.float32
-        )
+            # Combine external features
+            external = torch.tensor(
+                [temperature, float(holiday)],
+                dtype=torch.float32
+            )
+        else:
+            external = torch.zeros(2, dtype=torch.float32)
 
         # Find the corresponding datapoint
         closeness = self.data[close_idx]
