@@ -4,6 +4,7 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, Subset
 
 import numpy as np
+import matplotlib.pyplot as plt
 
 from model import DeepLGR
 from data import TaxiBJDataset, load_taxibj, load_external_data
@@ -285,3 +286,24 @@ test_mae, test_smape = evaluate(
 
 print(f"Test MAE: {test_mae:.4f}")
 print(f"Test SMAPE: {test_smape:.4f}")
+
+# Plot training and validation MAE
+epochs = range(1, len(history["train_loss"]) + 1)
+
+plt.figure(figsize=(10, 6))
+plt.plot(epochs, history["train_loss"], label="Training MAE")
+plt.plot(epochs, history["val_mae"], label="Validation MAE")
+
+plt.xlabel("Epoch")
+plt.ylabel("MAE")
+plt.title("Training and Validation MAE")
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+
+if USE_EXTERNAL:
+    plt.savefig("loss_over_epochs_external.png")
+else:
+    plt.savefig("loss_over_epochs_baseline.png")
+
+plt.show()
