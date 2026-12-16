@@ -1,5 +1,7 @@
 import argparse
+import inspect
 import os
+from functools import lru_cache
 
 import torch
 from torch import nn
@@ -12,75 +14,92 @@ from model import DeepLGR
 from data import TaxiBJDataset, load_taxibj, load_external_data, EXTERNAL_DIM
 
 
-# ---------------------------------------------------------------------------
-# Settings
-# ---------------------------------------------------------------------------
-parser = argparse.ArgumentParser(description="DeepLGR with external features on TaxiBJ")
-parser.add_argument("--external", choices=["on", "off", "both"], default="both",
-                    help="'on' = with core modulation, 'off' = original DeepLGR, 'both' = run the ablation")
-parser.add_argument("--seeds", type=int, nargs="+", default=[42],
-                    help="one run per seed and setting, e.g. --seeds 42 43 44")
-parser.add_argument("--years", nargs="+", default=["15"], choices=["13", "14", "15", "16"],
-                    help="which yearly TaxiBJ flow files to use, e.g. --years 13 14 15")
-parser.add_argument("--data-dir", default="data/TaxiBJ")
-parser.add_argument("--epochs", type=int, default=100)
-parser.add_argument("--lr", type=float, default=0.005)
-parser.add_argument("--batch-size", type=int, default=16)
-args = parser.parse_args()
-
 # Set the device according to what is available
 device = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cpu"
-print(f"Using {device} device")
+torch.use_deterministic_algorithms(True)
+
+# ---------------------------------------------------------------------------
+# Default configuration = the baseline (DeepLGR + external features).
+# Every key can be overridden with train_deeplgr(key=value).
+# Any argument of DeepLGR.__init__ (e.g. n_filters, n_residuals, flag_global)
+# can be passed too, even if it is not listed here.
+# ---------------------------------------------------------------------------
+DEFAULTS = dict(
+    # Data
+    years=("15",),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
+    data_dir="data/TaxiBJ",
+    t_params=(5, 3, 3),         # closeness, period, trend (used by data and model)
+
+    # Training
+    epochs=100,
+    lr=0.001,
+    batch_size=16,
+    seed=42,
+
+    # Model
+    use_external=True,          # False = original DeepLGR without external features
+    modulator_hidden=32,       # hidden size of the core modulator
+    core_modulation="feature",     # "full" or "feature"
+    n_residuals=9,
+    n_filters=64,
+)
+
+# Keys handled by the data pipeline and the training loop; everything else goes to DeepLGR
+DATA_KEYS = {"years", "data_dir", "t_params"}
+TRAIN_KEYS = {"epochs", "lr", "batch_size", "seed", "run_name", "checkpoint_dir", "verbose"}
+MODEL_KEYS = set(inspect.signature(DeepLGR.__init__).parameters) - {"self"}
+
 
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
-data, dates = load_taxibj([
-    os.path.join(args.data_dir, f"BJ{year}_M32x32_T30_InOut.h5")
-    for year in args.years
-])
+@lru_cache(maxsize=None)
+def prepare_data(years, data_dir, t_params):
+    # Cached: runs with the same data settings (e.g. all runs of an ablation) load the files only once
+    data, dates = load_taxibj([
+        os.path.join(data_dir, f"BJ{year}_M32x32_T30_InOut.h5")
+        for year in years
+    ])
 
-weather, holidays = load_external_data(
-    os.path.join(args.data_dir, "BJ_Meteorology.h5"),
-    os.path.join(args.data_dir, "BJ_Holiday.txt")
-)
+    weather, holidays = load_external_data(
+        os.path.join(data_dir, "BJ_Meteorology.h5"),
+        os.path.join(data_dir, "BJ_Holiday.txt")
+    )
 
-# Configure sample size for closeness, period and trend
-t_params = (5, 3, 3)
+    # Construct dataset
+    dataset = TaxiBJDataset(
+        data,
+        dates,
+        weather,
+        holidays,
+        t_params=t_params
+    )
 
-# Construct dataset
-dataset = TaxiBJDataset(
-    data,
-    dates,
-    weather,
-    holidays,
-    t_params=t_params
-)
+    # Chronological split: first 80% train, next 10% validation, last 10% test
+    train_ratio = 0.8
+    validation_ratio = 0.9
 
-# Chronological split: first 80% train, next 10% validation, last 10% test
-train_ratio = 0.8
-validation_ratio = 0.9
+    dataset_size = len(dataset)
+    train_size = int(train_ratio * dataset_size)
+    validation_size = int(validation_ratio * dataset_size)
 
-dataset_size = len(dataset)
-train_size = int(train_ratio * dataset_size)
-validation_size = int(validation_ratio * dataset_size)
+    train_indices = range(0, train_size)
+    val_indices = range(train_size, validation_size)
+    test_indices = range(validation_size, dataset_size)
 
-train_indices = range(0, train_size)
-val_indices = range(train_size, validation_size)
-test_indices = range(validation_size, dataset_size)
+    # Scaling statistics come from the training period only
+    dataset.fit_normalization(train_indices)
 
-# Scaling statistics come from the training period only
-dataset.fit_normalization(train_indices)
+    print(f"Data years {', '.join(years)}: "
+          f"{len(train_indices)} train / {len(val_indices)} val / {len(test_indices)} test samples, "
+          f"flow range [{dataset.flow_min:.1f}, {dataset.flow_max:.1f}], external size {EXTERNAL_DIM}")
 
-train_dataset = Subset(dataset, train_indices)
-val_dataset = Subset(dataset, val_indices)
-test_dataset = Subset(dataset, test_indices)
-
-print("Training samples:", len(train_dataset))
-print("Validation samples:", len(val_dataset))
-print("Test samples:", len(test_dataset))
-print(f"Flow range used for scaling: [{dataset.flow_min:.1f}, {dataset.flow_max:.1f}]")
-print("External feature size:", EXTERNAL_DIM)
+    return (
+        dataset,
+        Subset(dataset, train_indices),
+        Subset(dataset, val_indices),
+        Subset(dataset, test_indices),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -90,10 +109,12 @@ def train_loop(
     model,
     train_loader,
     val_loader,
+    dataset,
     device,
     checkpoint_path,
     epochs=100,
     learning_rate=0.005,
+    verbose=True,
 ):
 
     # Keep track of the best epoch
@@ -126,7 +147,7 @@ def train_loop(
 
         # Since the model uses three input tensors as input and concatenates them itself,
         # we need to retrieve them separately and store them all on the used device.
-        # We also need to store the targets.
+        # Naturally we also need to store the targets.
         for closeness, period, trend, external, target in train_loader:
             closeness = closeness.to(device)
             period = period.to(device)
@@ -165,6 +186,7 @@ def train_loop(
         val_mae, val_smape = evaluate(
             model,
             val_loader,
+            dataset,
             device
         )
 
@@ -173,12 +195,13 @@ def train_loop(
         history["val_mae"].append(val_mae)
         history["val_smape"].append(val_smape)
 
-        print(
-            f"Epoch [{epoch+1}/{epochs}] "
-            f"Train MAE (scaled): {train_loss:.4f} "
-            f"Val MAE: {val_mae:.4f} "
-            f"Val SMAPE: {val_smape:.4f}"
-        )
+        if verbose:
+            print(
+                f"Epoch [{epoch+1}/{epochs}] "
+                f"Train MAE (scaled): {train_loss:.4f} "
+                f"Val MAE: {val_mae:.4f} "
+                f"Val SMAPE: {val_smape:.4f}"
+            )
 
         # Save best model (one file per run, overwritten when the model improves)
         if val_mae < best_val_mae:
@@ -193,7 +216,7 @@ def train_loop(
     return model, history, best_epoch
 
 
-def evaluate(model, dataloader, device):
+def evaluate(model, dataloader, dataset, device):
     # Set mode to test mode
     model.eval()
 
@@ -204,7 +227,7 @@ def evaluate(model, dataloader, device):
 
     with torch.no_grad():
         for closeness, period, trend, external, target in dataloader:
-            # Store each input tensor and the labels on the correct device
+            # Again, store each input tensor and the labels on the correct device
             closeness = closeness.to(device)
             period = period.to(device)
             trend = trend.to(device)
@@ -249,9 +272,21 @@ def evaluate(model, dataloader, device):
     return mae, smape
 
 
-def run(use_external, seed):
-    tag = "external" if use_external else "baseline"
-    print(f"\n===== {tag}, seed {seed} =====")
+def train_deeplgr(run_name="baseline", checkpoint_dir="checkpoints", verbose=True, **overrides):
+    # Train and test one DeepLGR model. Everything not given falls back to DEFAULTS.
+    # Returns a dict with the per-epoch history and the test scores of the best epoch.
+    unknown = set(overrides) - DATA_KEYS - TRAIN_KEYS - MODEL_KEYS
+    if unknown:
+        raise TypeError(f"Unknown setting(s) {sorted(unknown)}. "
+                        f"Valid: {sorted(DATA_KEYS | TRAIN_KEYS | MODEL_KEYS)}")
+
+    cfg = {**DEFAULTS, **overrides}
+    seed = cfg["seed"]
+
+    # Data (cached across runs with the same data settings)
+    dataset, train_dataset, val_dataset, test_dataset = prepare_data(
+        tuple(str(y) for y in cfg["years"]), cfg["data_dir"], tuple(cfg["t_params"])
+    )
 
     # Set seed for reproducibility (also fixes the shuffling order)
     np.random.seed(seed)
@@ -260,62 +295,94 @@ def run(use_external, seed):
 
     # drop_last avoids a batch of size 1, which BatchNorm on the
     # 1x1 pooled GlobalNet branch cannot handle in training mode
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True,
+    train_loader = DataLoader(train_dataset, batch_size=cfg["batch_size"], shuffle=True,
                               drop_last=True, generator=generator)
-    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False)
+    val_loader = DataLoader(val_dataset, batch_size=cfg["batch_size"], shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=cfg["batch_size"], shuffle=False)
 
-    # Initiate the model
-    model = DeepLGR(
+    # Model: fixed TaxiBJ settings, then every DeepLGR argument found in the config
+    model_kwargs = dict(
         in_channels=2,
         out_channels=2,
-        n_residuals=9,
-        n_filters=64,
-        t_params=t_params,
         height=32,
         width=32,
         pred_step=1,
         flag_global=True,
         predictor="td",
         external_dim=EXTERNAL_DIM,
-        use_external=use_external
-    ).to(device)
+    )
+    model_kwargs.update({k: v for k, v in cfg.items() if k in MODEL_KEYS})
+    model = DeepLGR(**model_kwargs).to(device)
 
-    checkpoint_path = f"best_model_{tag}_seed{seed}.pth"
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    safe_name = "".join(c if c.isalnum() or c in "-_.=" else "_" for c in run_name)
+    checkpoint_path = os.path.join(checkpoint_dir, f"best_{safe_name}_seed{seed}.pth")
+
+    print(f"\n===== {run_name}, seed {seed} ({device}) =====")
 
     # Train the model
     model, history, best_epoch = train_loop(
         model,
         train_loader,
         val_loader,
+        dataset,
         device,
         checkpoint_path,
-        epochs=args.epochs,
-        learning_rate=args.lr
+        epochs=cfg["epochs"],
+        learning_rate=cfg["lr"],
+        verbose=verbose,
     )
 
     # Evaluate the best model
     model.load_state_dict(torch.load(checkpoint_path, weights_only=True))
-    test_mae, test_smape = evaluate(model, test_loader, device)
+    test_mae, test_smape = evaluate(model, test_loader, dataset, device)
 
-    print(f"[{tag}, seed {seed}] best epoch {best_epoch + 1} | "
+    print(f"[{run_name}, seed {seed}] best epoch {best_epoch + 1} | "
           f"Test MAE: {test_mae:.4f} | Test SMAPE: {test_smape:.4f}")
-    return test_mae, test_smape
+
+    return {
+        "epochs": np.arange(1, cfg["epochs"] + 1),
+        **{k: np.array(v) for k, v in history.items()},
+        "best_epoch": best_epoch + 1,
+        "test_mae": test_mae,
+        "test_smape": test_smape,
+    }
 
 
 # ---------------------------------------------------------------------------
-# Experiments: same data, split and seeds for both settings
+# python main.py  ->  trains the baseline (DeepLGR + external, default settings)
 # ---------------------------------------------------------------------------
-settings = {"on": [True], "off": [False], "both": [False, True]}[args.external]
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="DeepLGR with external features on TaxiBJ")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[DEFAULTS["seed"]],
+                        help="one run per seed, e.g. --seeds 42 43 44")
+    parser.add_argument("--years", nargs="+", default=list(DEFAULTS["years"]),
+                        choices=["13", "14", "15", "16"])
+    parser.add_argument("--epochs", type=int, default=DEFAULTS["epochs"])
+    parser.add_argument("--lr", type=float, default=DEFAULTS["lr"])
+    parser.add_argument("--batch-size", type=int, default=DEFAULTS["batch_size"])
+    parser.add_argument("--data-dir", default=DEFAULTS["data_dir"])
+    parser.add_argument("--no-external", action="store_true",
+                        help="train the original DeepLGR without external features instead")
+    args = parser.parse_args()
 
-results = {}
-for use_external in settings:
-    results[use_external] = [run(use_external, seed) for seed in args.seeds]
+    run_name = "deeplgr_no_external" if args.no_external else "baseline"
+    results = [
+        train_deeplgr(
+            run_name=run_name,
+            seed=seed,
+            years=args.years,
+            epochs=args.epochs,
+            lr=args.lr,
+            batch_size=args.batch_size,
+            data_dir=args.data_dir,
+            use_external=not args.no_external,
+        )
+        for seed in args.seeds
+    ]
 
-print("\n===== Summary (test set, original flow units) =====")
-for use_external, runs in results.items():
-    maes = np.array([r[0] for r in runs])
-    smapes = np.array([r[1] for r in runs])
-    name = "DeepLGR + external" if use_external else "DeepLGR baseline"
-    print(f"{name:20s} MAE {maes.mean():.4f} ± {maes.std():.4f} | "
-          f"SMAPE {smapes.mean():.4f} ± {smapes.std():.4f} | {len(runs)} seed(s)")
+    maes = np.array([r["test_mae"] for r in results])
+    smapes = np.array([r["test_smape"] for r in results])
+    print(f"\n===== Summary ({run_name}, test set, original flow units) =====")
+    print(f"MAE {maes.mean():.4f} ± {maes.std():.4f} | "
+          f"SMAPE {smapes.mean():.4f} ± {smapes.std():.4f} | {len(results)} seed(s)")

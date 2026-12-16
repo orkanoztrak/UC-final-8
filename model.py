@@ -1,5 +1,15 @@
+from enum import Enum
+
 import torch
 import torch.nn as nn
+
+
+class CoreModulation(str, Enum):
+    # Which part of the [d1, d2, d3] core tensor the external features modulate.
+    # Being a str-Enum, plain strings work too: core_modulation='feature'
+    FULL = 'full'        # one multiplier per core entry (d1 * d2 * d3 values)
+    FEATURE = 'feature'  # one multiplier per feature-mode slice (d3 values), shared over d1 and d2
+
 
 class DeepLGR(nn.Module):
     def __init__(self,
@@ -15,7 +25,8 @@ class DeepLGR(nn.Module):
                  predictor='td', # "td": tensor decomposition, "md": matrix decomposition
                  external_dim=0, # size of the external feature vector (0 = no external features)
                  use_external=True, # False = original DeepLGR (ablation baseline)
-                 modulator_hidden=128 # hidden size of the core modulator
+                 modulator_hidden=128, # hidden size of the core modulator
+                 core_modulation='full' # 'full' or 'feature', see CoreModulation
                  ):
 
         super(DeepLGR, self).__init__()
@@ -27,6 +38,12 @@ class DeepLGR(nn.Module):
         self.flag_global = flag_global
         self.predictor = predictor
         self.use_external = use_external and external_dim > 0
+        # Accepts 'full' / 'feature' or the enum members; anything else raises ValueError
+        try:
+            self.core_modulation = CoreModulation(core_modulation)
+        except ValueError:
+            options = [m.value for m in CoreModulation]
+            raise ValueError(f"core_modulation must be one of {options}, got {core_modulation!r}") from None
 
         if self.use_external and predictor != 'td':
             raise ValueError("External features are only used by the 'td' predictor (they modulate the core tensor).")
@@ -42,7 +59,7 @@ class DeepLGR(nn.Module):
         self.conv2 = nn.Conv2d(n_filters, n_filters, 3, 1, 1)
 
         if flag_global:
-            self.glonet = GlobalNet(64, 64, (1, 2, 4, 8), height, width)
+            self.glonet = GlobalNet(n_filters, n_filters, (1, 2, 4, 8), height, width)
 
         # specify predictor
 
@@ -73,10 +90,16 @@ class DeepLGR(nn.Module):
         # external features where that lowers the loss.
         if self.use_external:
             d1, d2, d3 = self.core_shape
+            if self.core_modulation == CoreModulation.FULL:
+                self.modulation_shape = (d1, d2, d3)  # every core entry
+            else:
+                self.modulation_shape = (1, 1, d3)    # feature mode only, broadcast over d1 and d2
+
+            n_multipliers = self.modulation_shape[0] * self.modulation_shape[1] * self.modulation_shape[2]
             self.core_modulator = nn.Sequential(
                 nn.Linear(external_dim, modulator_hidden),
                 nn.ReLU(),
-                nn.Linear(modulator_hidden, d1 * d2 * d3),
+                nn.Linear(modulator_hidden, n_multipliers),
                 nn.Tanh()
             )
             nn.init.zeros_(self.core_modulator[2].weight)
@@ -109,8 +132,9 @@ class DeepLGR(nn.Module):
             out = out.reshape(b, self.n_filters, -1).permute(0, 2, 1)  # [b, H*W, n_filters]
 
             if self.use_external:
-                modulation = self.core_modulator(external).view(b, *self.core_shape)  # [b, 16, 16, 32]
-                core = self.core.unsqueeze(0) * (1 + modulation)  # [b, 16, 16, 32]
+                # [b, 16, 16, 32] for 'full', [b, 1, 1, 32] for 'feature'
+                modulation = self.core_modulator(external).view(b, *self.modulation_shape)
+                core = self.core.unsqueeze(0) * (1 + modulation)  # broadcasts to [b, 16, 16, 32]
             else:
                 # Original DeepLGR: the same core for every sample
                 core = self.core.unsqueeze(0).expand(b, -1, -1, -1)  # [b, 16, 16, 32]
