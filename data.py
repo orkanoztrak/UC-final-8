@@ -207,12 +207,12 @@ class TaxiBJDataset(Dataset):
         self.ext_std[:2] = continuous.std(dim=0).clamp_min(1e-6)
 
     def scale_flow(self, x):
-        # Min-max scale crowd flows to [-1, 1], as in ST-ResNet / DeepLGR
-        return 2.0 * (x - self.flow_min) / (self.flow_max - self.flow_min) - 1.0
+        # Min-max scale crowd flows to [0, 1]
+        return (x - self.flow_min) / (self.flow_max - self.flow_min)
 
     def inverse_scale_flow(self, x):
         # Map scaled values back to the original flow counts
-        return (x + 1.0) / 2.0 * (self.flow_max - self.flow_min) + self.flow_min
+        return x * (self.flow_max - self.flow_min) + self.flow_min
 
     def __len__(self):
         return len(self.samples)

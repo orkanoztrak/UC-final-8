@@ -26,6 +26,7 @@ device = torch.accelerator.current_accelerator().type if torch.accelerator.is_av
 DEFAULTS = dict(
     # Data
     years=("15",),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
+    years=("15",),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
     data_dir="data/TaxiBJ",
     t_params=(5, 3, 3),         # closeness, period, trend (used by data and model)
 
@@ -179,8 +180,8 @@ def train_loop(
             total_loss += loss.item() * target.size(0)
             total_samples += target.size(0)
 
-        # Training MAE on the scaled [-1, 1] flows
-        train_loss = total_loss / total_samples
+        # Training MAE in original flow units (min-max scaling is linear, so MAE converts exactly)
+        train_loss = total_loss / total_samples * (dataset.flow_max - dataset.flow_min)
 
         # Calculate performance on validation set (in original flow units)
         val_mae, val_smape = evaluate(
@@ -198,7 +199,7 @@ def train_loop(
         if verbose:
             print(
                 f"Epoch [{epoch+1}/{epochs}] "
-                f"Train MAE (scaled): {train_loss:.4f} "
+                f"Train MAE: {train_loss:.4f} "
                 f"Val MAE: {val_mae:.4f} "
                 f"Val SMAPE: {val_smape:.4f}"
             )
@@ -449,8 +450,7 @@ if __name__ == "__main__":
             lr=args.lr,
             batch_size=args.batch_size,
             data_dir=args.data_dir,
-            use_external=not args.no_external,
-            pretrain_finetune=args.pretrain_finetune,
+            use_external=args.no_external,
         )
         for seed in args.seeds
     ]
