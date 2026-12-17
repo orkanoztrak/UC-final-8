@@ -16,7 +16,6 @@ from data import TaxiBJDataset, load_taxibj, load_external_data, EXTERNAL_DIM
 
 # Set the device according to what is available
 device = torch.accelerator.current_accelerator().type if torch.accelerator.is_available() else "cpu"
-torch.use_deterministic_algorithms(True)
 
 # ---------------------------------------------------------------------------
 # Default configuration = the baseline (DeepLGR + external features).
@@ -26,7 +25,7 @@ torch.use_deterministic_algorithms(True)
 # ---------------------------------------------------------------------------
 DEFAULTS = dict(
     # Data
-    years=("15",),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
+    years=("15"),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
     data_dir="data/TaxiBJ",
     t_params=(5, 3, 3),         # closeness, period, trend (used by data and model)
 
