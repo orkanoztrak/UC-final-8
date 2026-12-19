@@ -25,7 +25,7 @@ device = torch.accelerator.current_accelerator().type if torch.accelerator.is_av
 # ---------------------------------------------------------------------------
 DEFAULTS = dict(
     # Data
-    years=("15"),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
+    years=("15",),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
     data_dir="data/TaxiBJ",
     t_params=(5, 3, 3),         # closeness, period, trend (used by data and model)
 
@@ -38,7 +38,7 @@ DEFAULTS = dict(
     # Model
     use_external=True,          # False = original DeepLGR without external features
     modulator_hidden=32,       # hidden size of the core modulator
-    core_modulation="feature",     # "full" or "feature"
+    core_modulation="full",     # "full" or "feature"
     n_residuals=9,
     n_filters=64,
 )
@@ -123,8 +123,9 @@ def train_loop(
     criterion = nn.L1Loss()
 
     # Use the Adam optimizer with the learning rate like in the paper
+    # Explicitly filter for parameters that are unfrozen, since we perform both full training and finetuning
     optimizer = optim.Adam(
-        model.parameters(),
+        filter(lambda p: p.requires_grad, model.parameters()),
         lr=learning_rate
     )
 
@@ -271,7 +272,19 @@ def evaluate(model, dataloader, dataset, device):
     return mae, smape
 
 
-def train_deeplgr(run_name="baseline", checkpoint_dir="checkpoints", verbose=True, **overrides):
+def freeze_parameters(model):
+    """Helper function to freeze all parameters except the external core_modulator."""
+    for name, param in model.named_parameters():
+        param.requires_grad = (
+            name.startswith("core_modulator.")
+        )
+
+
+def train_deeplgr(run_name="baseline",
+                  checkpoint_dir="checkpoints",
+                  verbose=True,
+                  pretrain_finetune=False,
+                  **overrides):
     # Train and test one DeepLGR model. Everything not given falls back to DEFAULTS.
     # Returns a dict with the per-epoch history and the test scores of the best epoch.
     unknown = set(overrides) - DATA_KEYS - TRAIN_KEYS - MODEL_KEYS
@@ -311,7 +324,6 @@ def train_deeplgr(run_name="baseline", checkpoint_dir="checkpoints", verbose=Tru
         external_dim=EXTERNAL_DIM,
     )
     model_kwargs.update({k: v for k, v in cfg.items() if k in MODEL_KEYS})
-    model = DeepLGR(**model_kwargs).to(device)
 
     os.makedirs(checkpoint_dir, exist_ok=True)
     safe_name = "".join(c if c.isalnum() or c in "-_.=" else "_" for c in run_name)
@@ -319,18 +331,72 @@ def train_deeplgr(run_name="baseline", checkpoint_dir="checkpoints", verbose=Tru
 
     print(f"\n===== {run_name}, seed {seed} ({device}) =====")
 
-    # Train the model
-    model, history, best_epoch = train_loop(
-        model,
-        train_loader,
-        val_loader,
-        dataset,
-        device,
-        checkpoint_path,
-        epochs=cfg["epochs"],
-        learning_rate=cfg["lr"],
-        verbose=verbose,
-    )
+    if pretrain_finetune:
+        # Stage 1: Pretrain baseline without external features
+        pretrain_model_kwargs = {
+            **model_kwargs,
+            "use_external": False,
+        }
+        pretrain_model = DeepLGR(**pretrain_model_kwargs).to(device)
+        pretrain_ckpt = os.path.join(
+            checkpoint_dir, f"pretrain_{safe_name}_seed{seed}.pth"
+        )
+        print("Stage 1: Pretrain (no external)")
+        pretrain_model, _, pretrain_best_epoch = train_loop(
+            pretrain_model,
+            train_loader,
+            val_loader,
+            dataset,
+            device,
+            pretrain_ckpt,
+            epochs=cfg["epochs"],
+            learning_rate=cfg["lr"],
+            verbose=verbose,
+        )
+        pretrain_state = torch.load(pretrain_ckpt, weights_only=True)
+
+        # Stage 2: Instantiate a new model with the learned weights, and only adjust the modulation network
+        finetune_model_kwargs = {
+            **model_kwargs,
+            "use_external": True,
+            "external_dim": EXTERNAL_DIM,
+        }
+        model = DeepLGR(**finetune_model_kwargs).to(device)
+        missing, unexpected = model.load_state_dict(pretrain_state, strict=False)
+
+        freeze_parameters(model)
+        print(
+            f"Stage 2: Finetuning using external variables"
+            f"loaded pretrain epoch {pretrain_best_epoch + 1})"
+        )
+        model, history, best_epoch = train_loop(
+            model,
+            train_loader,
+            val_loader,
+            dataset,
+            device,
+            checkpoint_path,
+            epochs=cfg["epochs"],
+            learning_rate=cfg["lr"],
+            verbose=verbose,
+        )
+
+    else:
+        # Instantiate the model, all parameters are learnable
+        model = DeepLGR(**model_kwargs).to(device)
+
+        # Train the model
+        model, history, best_epoch = train_loop(
+            model,
+            train_loader,
+            val_loader,
+            dataset,
+            device,
+            checkpoint_path,
+            epochs=cfg["epochs"],
+            learning_rate=cfg["lr"],
+            verbose=verbose,
+        )
 
     # Evaluate the best model
     model.load_state_dict(torch.load(checkpoint_path, weights_only=True))
@@ -363,9 +429,17 @@ if __name__ == "__main__":
     parser.add_argument("--data-dir", default=DEFAULTS["data_dir"])
     parser.add_argument("--no-external", action="store_true",
                         help="train the original DeepLGR without external features instead")
+    parser.add_argument("--pretrain-finetune", action="store_true",
+                        help="pretrain without external features, "
+                             "then finetune using external features")
     args = parser.parse_args()
 
-    run_name = "deeplgr_no_external" if args.no_external else "baseline"
+    if args.pretrain_finetune:
+        run_name = "pretrain_finetune"
+    elif args.no_external:
+        run_name = "deeplgr_no_external"
+    else:
+        run_name = "baseline"
     results = [
         train_deeplgr(
             run_name=run_name,
@@ -376,6 +450,7 @@ if __name__ == "__main__":
             batch_size=args.batch_size,
             data_dir=args.data_dir,
             use_external=not args.no_external,
+            pretrain_finetune=args.pretrain_finetune,
         )
         for seed in args.seeds
     ]
