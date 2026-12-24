@@ -26,7 +26,6 @@ device = torch.accelerator.current_accelerator().type if torch.accelerator.is_av
 DEFAULTS = dict(
     # Data
     years=("15",),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
-    years=("15",),              # yearly TaxiBJ flow files, e.g. ("13", "14", "15")
     data_dir="data/TaxiBJ",
     t_params=(5, 3, 3),         # closeness, period, trend (used by data and model)
 
