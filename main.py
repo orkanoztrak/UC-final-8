@@ -436,10 +436,13 @@ if __name__ == "__main__":
 
     if args.pretrain_finetune:
         run_name = "pretrain_finetune"
+        use_external = False
     elif args.no_external:
-        run_name = "deeplgr_no_external"
+        run_name = "deeplgr_no_external/baseline"
+        use_external = False
     else:
-        run_name = "baseline"
+        run_name = "deeplgr_external"
+        use_external = True
     results = [
         train_deeplgr(
             run_name=run_name,
@@ -449,7 +452,7 @@ if __name__ == "__main__":
             lr=args.lr,
             batch_size=args.batch_size,
             data_dir=args.data_dir,
-            use_external=args.no_external,
+            use_external=use_external,
         )
         for seed in args.seeds
     ]
