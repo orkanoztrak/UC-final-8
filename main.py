@@ -367,9 +367,10 @@ def train_deeplgr(run_name="baseline",
         missing, unexpected = model.load_state_dict(pretrain_state, strict=False)
 
         freeze_parameters(model)
-        print(
-            f"Stage 2: Finetuning using external variables"
-            f"loaded pretrain epoch {pretrain_best_epoch + 1})"
+        print("\n"
+            f"Stage 2: Finetuning using external variables \n"
+            f"loaded pretrain epoch {pretrain_best_epoch + 1}"
+            "\n"
         )
         model, history, best_epoch = train_loop(
             model,
@@ -457,6 +458,7 @@ if __name__ == "__main__":
             data_dir=args.data_dir,
             use_external=use_external,
             core_modulation=args.core_modulation,
+            pretrain_finetune=args.pretrain_finetune,
         )
         for seed in args.seeds
     ]
