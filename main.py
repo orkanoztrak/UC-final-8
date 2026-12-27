@@ -284,6 +284,7 @@ def train_deeplgr(run_name="baseline",
                   checkpoint_dir="checkpoints",
                   verbose=True,
                   pretrain_finetune=False,
+                  core_modulation="full",
                   **overrides):
     # Train and test one DeepLGR model. Everything not given falls back to DEFAULTS.
     # Returns a dict with the per-epoch history and the test scores of the best epoch.
@@ -322,6 +323,7 @@ def train_deeplgr(run_name="baseline",
         flag_global=True,
         predictor="td",
         external_dim=EXTERNAL_DIM,
+        core_modulation=core_modulation,
     )
     model_kwargs.update({k: v for k, v in cfg.items() if k in MODEL_KEYS})
 
@@ -432,6 +434,7 @@ if __name__ == "__main__":
     parser.add_argument("--pretrain-finetune", action="store_true",
                         help="pretrain without external features, "
                              "then finetune using external features")
+    parser.add_argument("--core-modulation", type=str, default=DEFAULTS["core_modulation"])
     args = parser.parse_args()
 
     if args.pretrain_finetune:
@@ -453,6 +456,7 @@ if __name__ == "__main__":
             batch_size=args.batch_size,
             data_dir=args.data_dir,
             use_external=use_external,
+            core_modulation=args.core_modulation,
         )
         for seed in args.seeds
     ]
