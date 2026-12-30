@@ -9,6 +9,8 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, Subset
 
 import numpy as np
+import matplotlib.pyplot as plt
+from scipy.ndimage import uniform_filter1d
 
 from model import DeepLGR
 from data import TaxiBJDataset, load_taxibj, load_external_data, EXTERNAL_DIM
@@ -418,6 +420,91 @@ def train_deeplgr(run_name="baseline",
 
 
 # ---------------------------------------------------------------------------
+# Plotting
+# ---------------------------------------------------------------------------
+def plot_training_history(history, filename):
+    epochs = history["epochs"]
+    train_mae = history["train_loss"]
+    val_mae = history["val_mae"]
+
+    # Perform smoothing identical to the ablation plots
+    def smooth(y, window=5):
+        return uniform_filter1d(y.astype(float), size=window)
+
+    train_smoothed = smooth(train_mae)
+    val_smoothed = smooth(val_mae)
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    fig.patch.set_facecolor('#F8F9FA')
+    ax.set_facecolor('#FFFFFF')
+
+    # Plot training MAE
+    ax.plot(
+        epochs,
+        train_smoothed,
+        color='#457B9D',
+        linewidth=2,
+        label='Training MAE'
+    )
+    ax.fill_between(
+        epochs,
+        np.minimum(train_smoothed, train_mae),
+        np.maximum(train_smoothed, train_mae),
+        alpha=0.15,
+        color='#457B9D'
+    )
+
+    # Plot validation MAE
+    ax.plot(
+        epochs,
+        val_smoothed,
+        color='#E63946',
+        linewidth=2,
+        label='Validation MAE'
+    )
+    ax.fill_between(
+        epochs,
+        np.minimum(val_smoothed, val_mae),
+        np.maximum(val_smoothed, val_mae),
+        alpha=0.15,
+        color='#E63946'
+    )
+
+    ax.set_title(
+        'Training and Validation MAE',
+        fontsize=13,
+        fontweight='bold',
+        pad=10
+    )
+
+    ax.set_xlabel('Epoch', fontsize=10)
+    ax.set_ylabel(
+        'MAE)',
+        fontsize=10
+    )
+
+    # Keep the curves readable
+    ax.set_ylim(
+        0,
+        1.15 * max(train_smoothed.max(), val_smoothed.max())
+    )
+
+    ax.legend(fontsize=9, framealpha=0.8)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.grid(axis='y', alpha=0.3, linestyle=':')
+
+    plt.savefig(
+        filename,
+        dpi=150,
+        bbox_inches='tight',
+        facecolor=fig.get_facecolor()
+    )
+
+    print(f"Saved {filename}")
+    plt.close()
+
+# ---------------------------------------------------------------------------
 # python main.py  ->  trains the baseline (DeepLGR + external, default settings)
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
@@ -436,6 +523,8 @@ if __name__ == "__main__":
                         help="pretrain without external features, "
                              "then finetune using external features")
     parser.add_argument("--core-modulation", type=str, default=DEFAULTS["core_modulation"])
+    parser.add_argument("--plot", action="store_true",
+                        help="generate a training and validation MAE plot")
     args = parser.parse_args()
 
     if args.pretrain_finetune:
@@ -447,21 +536,32 @@ if __name__ == "__main__":
     else:
         run_name = "deeplgr_external"
         use_external = True
-    results = [
-        train_deeplgr(
-            run_name=run_name,
-            seed=seed,
-            years=args.years,
-            epochs=args.epochs,
-            lr=args.lr,
-            batch_size=args.batch_size,
-            data_dir=args.data_dir,
-            use_external=use_external,
-            core_modulation=args.core_modulation,
-            pretrain_finetune=args.pretrain_finetune,
-        )
-        for seed in args.seeds
-    ]
+
+    for seed in args.seeds:
+        results = []
+
+        result = train_deeplgr(
+                    run_name=run_name,
+                    seed=seed,
+                    years=args.years,
+                    epochs=args.epochs,
+                    lr=args.lr,
+                    batch_size=args.batch_size,
+                    data_dir=args.data_dir,
+                    use_external=use_external,
+                    core_modulation=args.core_modulation,
+                    pretrain_finetune=args.pretrain_finetune,
+                )
+
+        results.append(result)
+
+        if args.plot:
+            filename = f"loss_over_epochs.png"
+
+            plot_training_history(
+                result,
+                filename
+            )
 
     maes = np.array([r["test_mae"] for r in results])
     smapes = np.array([r["test_smape"] for r in results])
